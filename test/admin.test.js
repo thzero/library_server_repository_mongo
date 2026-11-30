@@ -195,6 +195,7 @@ describe('search', () => {
 	// Regression: the whole pipeline, projections included, ran a second time
 	// with a $count on the end, to count what the first run had just fetched.
 	it('unpaged, runs one query with a single projection and no count', async () => {
+		repository._searchLimit = () => null;
 		await repository.search('cid', {});
 		assert.equal(collection.calls.aggregate.length, 1);
 		const pipeline = collection.calls.aggregate[0];
@@ -247,6 +248,7 @@ describe('search, paged', () => {
 	});
 
 	it('ignores paging values that are not usable', async () => {
+		repository._searchLimit = () => null;
 		await repository.search('cid', { skip: '1', limit: 0, sort: {} });
 		assert.equal(collection.calls.aggregate.length, 1, 'unpaged');
 		const names = collection.calls.aggregate[0].map(stage => Object.keys(stage)[0]);
@@ -254,8 +256,68 @@ describe('search, paged', () => {
 	});
 
 	it('a sort without a page does not trigger a count', async () => {
+		repository._searchLimit = () => null;
 		await repository.search('cid', { sort: { id: 1 } });
 		assert.equal(collection.calls.aggregate.length, 1);
 		assert.deepEqual(collection.calls.aggregate[0][2], { $sort: { id: 1 } });
+	});
+});
+
+describe('search, limits', () => {
+	const docs = [ { id: 'a' }, { id: 'b' }, { id: 'c' } ];
+	const limitStage = () => collection.calls.aggregate[1].find(stage => stage.$limit);
+	const sortStage = () => collection.calls.aggregate[1].find(stage => stage.$sort);
+
+	beforeEach(() => {
+		collection = newCollection(docs);
+		repository = new TestAdminRepository(collection, session);
+		inject(repository, '_logger', newLogger());
+		inject(repository, '_config', { get: () => null });
+	});
+
+	it('applies the default limit when none is asked for, and still reports the full total', async () => {
+		const response = await repository.search('cid', {});
+		assert.deepEqual(limitStage(), { $limit: 100 });
+		assert.equal(response.results.total, 3);
+	});
+
+	it('caps an asked-for limit at the max', async () => {
+		await repository.search('cid', { limit: 5000 });
+		assert.deepEqual(limitStage(), { $limit: 1000 });
+	});
+
+	it('keeps an asked-for limit under the max', async () => {
+		await repository.search('cid', { limit: 7 });
+		assert.deepEqual(limitStage(), { $limit: 7 });
+	});
+
+	it('uses an overridden limit', async () => {
+		repository._searchLimit = () => ({ default: 10, max: 20 });
+		await repository.search('cid', {});
+		assert.deepEqual(limitStage(), { $limit: 10 });
+		collection.calls.aggregate.length = 0;
+		await repository.search('cid', { limit: 50 });
+		assert.deepEqual(limitStage(), { $limit: 20 });
+	});
+
+	it('sorts only on allowed keys, ascending or descending', async () => {
+		await repository.search('cid', { sort: { id: -1, password: 1, updatedTimestamp: 1, createdTimestamp: { $gt: 0 } } });
+		assert.deepEqual(sortStage(), { $sort: { id: -1, updatedTimestamp: 1 } });
+	});
+
+	it('drops the sort when nothing in it is allowed', async () => {
+		await repository.search('cid', { sort: { secret: 1 } });
+		assert.equal(sortStage(), undefined);
+	});
+
+	it('uses overridden sort keys, or any key when overridden to null', async () => {
+		repository._searchSortKeys = () => [ 'name' ];
+		await repository.search('cid', { sort: { name: 1, id: 1 } });
+		assert.deepEqual(sortStage(), { $sort: { name: 1 } });
+
+		collection.calls.aggregate.length = 0;
+		repository._searchSortKeys = () => null;
+		await repository.search('cid', { sort: { anything: -1 } });
+		assert.deepEqual(sortStage(), { $sort: { anything: -1 } });
 	});
 });

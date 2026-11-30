@@ -61,9 +61,11 @@ class BaseAdminMongoRepository extends MongoRepository {
 		}
 	}
 
-	// Unpaged unless params carries a skip or a limit. Unpaged is one query, and
-	// the total is the length of the data. Paged, the count runs as well, over the
-	// stages that decide what matches and nothing else. This used to run the
+	// Paged whenever there is a skip or a limit, and _searchLimit supplies a
+	// default limit, so a search is paged unless that is overridden to return
+	// null. Unpaged is one query, and the total is the length of the data. Paged,
+	// the count runs as well, over the stages that decide what matches and
+	// nothing else. This used to run the
 	// whole pipeline twice, projections included, the second time only to count
 	// what the first had already fetched, and had no way to page at all.
 	async search(correlationId, params) {
@@ -83,7 +85,7 @@ class BaseAdminMongoRepository extends MongoRepository {
 			];
 			this._searchQueryAdditional(queryMatch);
 
-			const paging = this._searchPaging(params);
+			const paging = this._searchPaging(params, correlationId);
 			const queryData = [ ...queryMatch ];
 			if (paging.sort)
 				queryData.push({ $sort: paging.sort });
@@ -164,19 +166,49 @@ class BaseAdminMongoRepository extends MongoRepository {
 
 	// skip, limit and sort from the search params, where present and usable. The
 	// base search schema allows none of them: an application that wants a paged
-	// admin list adds them to its search schema and has its UI send them.
-	_searchPaging(params) {
+	// admin list adds them to its search schema and has its UI send them. The
+	// limit falls back to _searchLimit's default and is capped at its max, and the
+	// sort keeps only the keys _searchSortKeys allows, ascending or descending.
+	_searchPaging(params, correlationId) {
 		const paging = { skip: 0, limit: 0, sort: null };
-		if (!params)
-			return paging;
 
-		if (Number.isInteger(params.skip) && params.skip > 0)
+		if (params && Number.isInteger(params.skip) && params.skip > 0)
 			paging.skip = params.skip;
-		if (Number.isInteger(params.limit) && params.limit > 0)
-			paging.limit = params.limit;
-		if (params.sort && (typeof params.sort === 'object') && (Object.keys(params.sort).length > 0))
-			paging.sort = params.sort;
+
+		const limits = this._searchLimit(correlationId, params) ?? {};
+		const positive = (value) => Number.isInteger(value) && (value > 0);
+		let limit = (params && positive(params.limit)) ? params.limit : (positive(limits.default) ? limits.default : 0);
+		if (positive(limits.max) && (!limit || (limit > limits.max)))
+			limit = limits.max;
+		paging.limit = limit;
+
+		if (params && params.sort && (typeof params.sort === 'object') && !Array.isArray(params.sort)) {
+			const allowed = this._searchSortKeys(correlationId, params);
+			const sort = {};
+			for (const [ key, direction ] of Object.entries(params.sort)) {
+				if ((direction !== 1) && (direction !== -1))
+					continue;
+				if (Array.isArray(allowed) && !allowed.includes(key))
+					continue;
+				sort[key] = direction;
+			}
+			if (Object.keys(sort).length > 0)
+				paging.sort = sort;
+		}
+
 		return paging;
+	}
+
+	// The default and largest page size for a search. Override to change them, or
+	// return null for no limit.
+	_searchLimit(correlationId, params) {
+		return { default: 100, max: 1000 };
+	}
+
+	// The fields a search may sort on. Override to add the collection's own, or
+	// return null to allow any field.
+	_searchSortKeys(correlationId, params) {
+		return [ 'id', 'createdTimestamp', 'updatedTimestamp' ];
 	}
 
 	_searchProjection(projection) {
