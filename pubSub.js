@@ -3,6 +3,7 @@ import { ObjectId } from 'mongodb';
 import MongoRepository from './index.js';
 
 import NotImplementedError from '@thzero/library_common/errors/notImplemented.js';
+import Response from '@thzero/library_common/response/index.js';
 
 class PubSubMongoRepository extends MongoRepository {
 	constructor() {
@@ -77,7 +78,8 @@ class PubSubMongoRepository extends MongoRepository {
 			return await this._openChangeStream(correlationId, collection);
 		}
 		catch (err) {
-			this._scheduleReconnect(correlationId, err, 'listen', this._changeStreamGeneration);
+			if (this._scheduleReconnect(correlationId, err, 'listen', this._changeStreamGeneration))
+				return Response.error('PubSubMongoRepository', 'listen', null, err, null, null, correlationId);
 			return this._error('PubSubMongoRepository', 'listen', null, err, null, null, correlationId);
 		}
 	}
@@ -312,15 +314,17 @@ class PubSubMongoRepository extends MongoRepository {
 		return Math.floor(delay / 2 + Math.random() * (delay / 2));
 	}
 
+	// Returns true when it logged err itself, so a caller that also reports the
+	// failure knows not to log the same error a second time.
 	_scheduleReconnect(correlationId, err, source, generation) {
 		if (this._shutdown)
-			return;
+			return false;
 		// An event from a stream that has already been replaced.
 		if (generation !== undefined && generation !== this._changeStreamGeneration)
-			return;
+			return false;
 		// 'error' is normally followed by 'close'; one reconnect covers both.
 		if (this._restartHandle)
-			return;
+			return false;
 
 		if (this._isChangeStreamHistoryLost(err)) {
 			this._logger.warn('PubSubMongoRepository', source, 'PubSub resume token is no longer valid; restarting from now.', err, correlationId);
@@ -371,6 +375,8 @@ class PubSubMongoRepository extends MongoRepository {
 		}, delayMs);
 		if (this._restartHandle.unref)
 			this._restartHandle.unref();
+
+		return !routine;
 	}
 
 	// Covers the case the events do not: a stream that died without emitting
